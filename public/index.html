@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MangaLib → PDF (локально)</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <main class="wrap">
+    <h1>MangaLib → PDF</h1>
+    <p class="lead">
+      Вставьте ссылку на <strong>страницу тайтла</strong> (список глав) или только на <strong>главу</strong> в поле ниже.
+      С телефона в той же Wi‑Fi сети запустите сервер с <code>MANGALIB_HOST=0.0.0.0</code> и откройте IP компьютера и порт <code>8765</code>.
+    </p>
+
+    <section class="card">
+      <label for="manga-url">URL тайтла</label>
+      <div class="row">
+        <input id="manga-url" type="url" placeholder="https://mangalib.me/..." autocomplete="off" />
+        <button type="button" id="btn-load">Загрузить главы</button>
+      </div>
+      <p id="manga-status" class="status" aria-live="polite"></p>
+
+      <label for="chapter-url-override" class="mt">Прямая ссылка на главу (можно без списка — только для PDF)</label>
+      <input id="chapter-url-override" type="url" placeholder="https://mangalib.me/.../v1/c1" autocomplete="off" />
+    </section>
+
+    <section class="card" id="chapters-section" hidden>
+      <label for="chapter-select">Глава</label>
+      <select id="chapter-select"></select>
+    </section>
+
+    <section class="card">
+      <div class="row actions">
+        <button type="button" id="btn-pdf" disabled>Скачать PDF</button>
+      </div>
+      <p id="pdf-status" class="status" aria-live="polite"></p>
+    </section>
+
+    <footer class="note">
+      <p>
+        Используйте только для личного просмотра и в соответствии с законами и правилами сайта.
+        Нужен <code>HTTP/2</code> (<code>httpx[http2]</code>). Если API недоступен, задайте <code>MANGALIB_API</code> (например <code>https://api2.mangalib.me</code>).
+      </p>
+    </footer>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>
