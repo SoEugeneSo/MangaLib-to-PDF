@@ -16,27 +16,40 @@
 cd mangalib-local
 ```
 
-### 2. Установка
+### 2. Запуск (проще всего)
 
-Нужен **Python 3.10+** (`python3 --version`).
+Нужен **Python 3.10+**. Будучи **в папке `mangalib-local`**:
+
+| Система | Как запустить |
+|--------|----------------|
+| **Windows** | Дважды щёлкните **`run.bat`** или в cmd: `run.bat` |
+| **macOS** | Дважды щёлкните **`run.command`** (если macOS спросит разрешение — в «Свойствах» разрешите выполнение) **или** в терминале: `./run.sh` |
+| **Linux / macOS (терминал)** | `./run.sh` или `python3 run.py` |
+
+Скрипт **`run.py`** сам создаст `.venv`, при необходимости выполнит `pip install` и запустит сервер.
+
+Откройте в браузере: **http://127.0.0.1:8765**
+
+Первый запуск **`run.sh`** / **`run.command`**: один раз выполните в папке проекта `chmod +x run.sh run.command`.
+
+### 3. Ручная установка (если нужен только venv)
 
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-```
-
-### 3. Запуск
-
-```bash
 .venv/bin/python server.py
 ```
-
-Откройте в браузере: **http://127.0.0.1:8765**
 
 С телефона в той же Wi‑Fi:
 
 ```bash
 MANGALIB_HOST=0.0.0.0 .venv/bin/python server.py
+```
+
+или после ручной установки:
+
+```bash
+MANGALIB_HOST=0.0.0.0 python3 run.py
 ```
 
 На телефоне: `http://<IP-компьютера>:8765`.
