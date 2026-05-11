@@ -1,18 +1,49 @@
 const $ = (id) => document.getElementById(id);
 
+const THEME_KEY = "mangalib-theme";
+
 const mangaUrl = $("manga-url");
 const btnLoad = $("btn-load");
+const btnCancelLoad = $("btn-cancel-load");
 const mangaStatus = $("manga-status");
 const chaptersSection = $("chapters-section");
 const chapterSelect = $("chapter-select");
 const chapterUrlOverride = $("chapter-url-override");
 const btnPdf = $("btn-pdf");
+const btnCancelPdf = $("btn-cancel-pdf");
 const pdfStatus = $("pdf-status");
+const btnTheme = $("btn-theme");
+const iconThemeDark = $("icon-theme-dark");
+const iconThemeLight = $("icon-theme-light");
 
 let lastManga = null;
+/** @type {AbortController | null} */
+let mangaLoadController = null;
+/** @type {string | null} */
+let activePdfJobId = null;
 
 async function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Имя файла для сохранения: не полагаемся на Content-Disposition (часто ломается с кириллицей). */
+function safeDownloadBasename(stem) {
+  let s = String(stem || "")
+    .trim()
+    .replace(/[/\\?%*:|"<>]/g, " ");
+  s = s.replace(/\s+/g, " ").trim();
+  return s || "manga";
+}
+
+/** Имя PDF: русское название манги, том/глава и при наличии — название главы (как на сайте). */
+function chapterPdfTitle(mangaTitle, volume, number, chapterName) {
+  const t = (mangaTitle || "Манга").trim() || "Манга";
+  const v = String(volume ?? "").trim();
+  const n = String(number ?? "").trim() || "?";
+  const cn = String(chapterName ?? "").trim();
+  const tail = cn ? ` — ${cn}` : "";
+  if (v && v !== "0") return `${t} — том ${v}, глава ${n}${tail}`;
+  return `${t} — глава ${n}${tail}`;
 }
 
 /** Опрос фоновой задачи PDF, обновляет статус «скачано X из Y». */
@@ -32,6 +63,9 @@ async function waitPdfJob(jobId) {
           ? ` (страница ${s.failed_index + 1}${s.total ? ` из ${s.total}` : ""})`
           : "";
       throw new Error((s.error || "Ошибка сборки PDF") + extra);
+    }
+    if (s.state === "cancelled") {
+      throw new Error(s.error || "Отменено");
     }
     if (s.state === "done") {
       setStatus(
@@ -69,11 +103,59 @@ function pdfCanRun() {
 }
 
 function updatePdfButton() {
-  btnPdf.disabled = !pdfCanRun();
+  btnPdf.disabled = !pdfCanRun() || Boolean(activePdfJobId);
 }
 
 chapterUrlOverride.addEventListener("input", updatePdfButton);
 chapterSelect.addEventListener("change", updatePdfButton);
+
+function applyTheme(theme) {
+  const t = theme === "light" ? "light" : "dark";
+  document.documentElement.dataset.theme = t;
+  document.documentElement.style.colorScheme = t === "light" ? "light" : "dark";
+  const meta = document.querySelector('meta[name="color-scheme"]');
+  if (meta) meta.setAttribute("content", t === "light" ? "light dark" : "dark light");
+  if (btnTheme) {
+    btnTheme.setAttribute("aria-pressed", t === "dark" ? "true" : "false");
+    const sr = btnTheme.querySelector(".sr-only");
+    if (sr) sr.textContent = t === "dark" ? "Тёмная тема" : "Светлая тема";
+  }
+  /* В тёмной теме — иконка солнца («светлее»); в светлой — луна («темнее»). */
+  if (iconThemeDark && iconThemeLight) {
+    iconThemeDark.hidden = t !== "light";
+    iconThemeLight.hidden = t !== "dark";
+  }
+}
+
+function initTheme() {
+  const saved = localStorage.getItem(THEME_KEY);
+  applyTheme(saved === "light" ? "light" : "dark");
+}
+
+btnTheme?.addEventListener("click", () => {
+  const next =
+    document.documentElement.dataset.theme === "light" ? "dark" : "light";
+  localStorage.setItem(THEME_KEY, next);
+  applyTheme(next);
+});
+
+initTheme();
+
+btnCancelLoad.addEventListener("click", () => {
+  mangaLoadController?.abort();
+});
+
+btnCancelPdf.addEventListener("click", async () => {
+  if (!activePdfJobId) return;
+  try {
+    await fetch(
+      `/api/pdf/cancel/${encodeURIComponent(activePdfJobId)}`,
+      { method: "POST" }
+    );
+  } catch {
+    /* сеть: воркер всё равно может завершиться сам */
+  }
+});
 
 btnLoad.addEventListener("click", async () => {
   const url = mangaUrl.value.trim();
@@ -81,7 +163,10 @@ btnLoad.addEventListener("click", async () => {
     setStatus(mangaStatus, "Введите URL", true);
     return;
   }
+  mangaLoadController?.abort();
+  mangaLoadController = new AbortController();
   btnLoad.disabled = true;
+  btnCancelLoad.hidden = false;
   setStatus(mangaStatus, "Загрузка списка глав…");
   chaptersSection.hidden = true;
   chapterSelect.innerHTML = "";
@@ -93,6 +178,7 @@ btnLoad.addEventListener("click", async () => {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url }),
+      signal: mangaLoadController.signal,
     });
     const data = await res.json();
     if (!res.ok) {
@@ -117,6 +203,7 @@ btnLoad.addEventListener("click", async () => {
         volume: ch.volume,
         number: ch.number,
         branch_id: ch.branch_id,
+        chapter_name: ch.chapter_name || "",
       };
       opt.value = JSON.stringify(valueObj);
       const baseLabel = `Том ${ch.volume}, гл. ${ch.number}`;
@@ -130,11 +217,19 @@ btnLoad.addEventListener("click", async () => {
     chaptersSection.hidden = data.chapters.length === 0;
     updatePdfButton();
   } catch (e) {
+    if (e?.name === "AbortError") {
+      setStatus(mangaStatus, "Загрузка отменена.");
+      chaptersSection.hidden = true;
+      updatePdfButton();
+      return;
+    }
     setStatus(mangaStatus, String(e.message || e), true);
     chaptersSection.hidden = true;
     updatePdfButton();
   } finally {
     btnLoad.disabled = false;
+    btnCancelLoad.hidden = true;
+    mangaLoadController = null;
   }
 });
 
@@ -144,6 +239,8 @@ btnPdf.addEventListener("click", async () => {
   if (!override && (!path || !lastManga)) return;
 
   btnPdf.disabled = true;
+  activePdfJobId = null;
+  btnCancelPdf.hidden = false;
   setStatus(pdfStatus, "Запрашиваю список страниц у API…");
 
   try {
@@ -176,14 +273,22 @@ btnPdf.addEventListener("click", async () => {
       return;
     }
 
-    const titleBase = lastManga
-      ? `${lastManga.slug_url || "manga"}_${chapterSelect.selectedOptions[0]?.textContent || "chapter"}`
-      : "mangalib_chapter";
+    const vol = pagesData.volume ?? chapterPayload?.volume;
+    const num = pagesData.number ?? chapterPayload?.number;
+    const chapterName =
+      (pagesData.chapter_name || "").trim() ||
+      (chapterPayload?.chapter_name || "").trim() ||
+      "";
+    const mangaTitle =
+      (override ? pagesData.manga_title : null) ||
+      lastManga?.title ||
+      "Манга";
+    const titleForPdf = chapterPdfTitle(mangaTitle, vol, num, chapterName);
 
     const startRes = await fetch("/api/pdf/start", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ urls, title: titleBase }),
+      body: JSON.stringify({ urls, title: titleForPdf }),
     });
     const startData = await startRes.json();
     if (!startRes.ok) {
@@ -195,6 +300,7 @@ btnPdf.addEventListener("click", async () => {
       return;
     }
     const { job_id: jobId, total: totalPages } = startData;
+    activePdfJobId = jobId;
     setStatus(pdfStatus, `Скачано 0 из ${totalPages} страниц…`);
 
     await waitPdfJob(jobId);
@@ -215,13 +321,15 @@ btnPdf.addEventListener("click", async () => {
     const blob = await pdfRes.blob();
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = pdfRes.headers.get("Content-Disposition")?.match(/filename="?([^";]+)"?/)?.[1] || "chapter.pdf";
+    a.download = `${safeDownloadBasename(titleForPdf)}.pdf`;
     a.click();
     URL.revokeObjectURL(a.href);
     setStatus(pdfStatus, "Готово.");
   } catch (e) {
     setStatus(pdfStatus, String(e.message || e), true);
   } finally {
+    activePdfJobId = null;
+    btnCancelPdf.hidden = true;
     updatePdfButton();
   }
 });

@@ -59,10 +59,27 @@ _jobs_lock = threading.Lock()
 _pdf_jobs: dict[str, dict] = {}
 
 
+def _safe_pdf_basename(name: str, max_len: int = 200) -> str:
+    """Имя файла без пути: кириллица сохраняется, убираются символы, опасные для ОС."""
+    s = (name or "").strip()
+    if not s:
+        return "manga"
+    for ch in '\\/:*?"<>|\n\r\t':
+        s = s.replace(ch, " ")
+    s = re.sub(r"\s+", " ", s).strip()
+    if not s:
+        return "manga"
+    return s[:max_len]
+
+
 def _pdf_job_worker(job_id: str, urls: list[str], title_safe: str) -> None:
     total = len(urls)
     try:
         with _jobs_lock:
+            if (_pdf_jobs.get(job_id) or {}).get("cancelled"):
+                _pdf_jobs[job_id]["state"] = "cancelled"
+                _pdf_jobs[job_id]["error"] = "Отменено"
+                return
             _pdf_jobs[job_id]["state"] = "downloading"
             _pdf_jobs[job_id]["total"] = total
             _pdf_jobs[job_id]["done"] = 0
@@ -70,6 +87,12 @@ def _pdf_job_worker(job_id: str, urls: list[str], title_safe: str) -> None:
         image_bytes_list: list[bytes] = []
         with httpx.Client(http2=True, timeout=60.0, follow_redirects=True) as client:
             for i, u in enumerate(urls):
+                with _jobs_lock:
+                    meta = _pdf_jobs.get(job_id) or {}
+                    if meta.get("cancelled"):
+                        _pdf_jobs[job_id]["state"] = "cancelled"
+                        _pdf_jobs[job_id]["error"] = "Отменено"
+                        return
                 r = client.get(u, headers=IMAGE_HEADERS)
                 if r.status_code != 200:
                     with _jobs_lock:
@@ -85,20 +108,32 @@ def _pdf_job_worker(job_id: str, urls: list[str], title_safe: str) -> None:
                     _pdf_jobs[job_id]["done"] = i + 1
 
         with _jobs_lock:
+            if (_pdf_jobs.get(job_id) or {}).get("cancelled"):
+                _pdf_jobs[job_id]["state"] = "cancelled"
+                _pdf_jobs[job_id]["error"] = "Отменено"
+                return
             _pdf_jobs[job_id]["state"] = "building"
 
         jpeg_parts = [_to_jpeg_bytes(b) for b in image_bytes_list]
         pdf_bytes = img2pdf.convert(*[io.BytesIO(b) for b in jpeg_parts])
 
         with _jobs_lock:
+            if (_pdf_jobs.get(job_id) or {}).get("cancelled"):
+                _pdf_jobs[job_id]["state"] = "cancelled"
+                _pdf_jobs[job_id]["error"] = "Отменено"
+                return
             _pdf_jobs[job_id]["pdf_bytes"] = pdf_bytes
             _pdf_jobs[job_id]["state"] = "done"
             _pdf_jobs[job_id]["done"] = total
     except Exception as e:
         with _jobs_lock:
             if job_id in _pdf_jobs:
-                _pdf_jobs[job_id]["state"] = "error"
-                _pdf_jobs[job_id]["error"] = str(e)
+                if _pdf_jobs[job_id].get("cancelled"):
+                    _pdf_jobs[job_id]["state"] = "cancelled"
+                    _pdf_jobs[job_id]["error"] = "Отменено"
+                else:
+                    _pdf_jobs[job_id]["state"] = "error"
+                    _pdf_jobs[job_id]["error"] = str(e)
 
 
 def _cleanup_old_jobs(max_age_sec: float = 1800.0) -> None:
@@ -110,7 +145,7 @@ def _cleanup_old_jobs(max_age_sec: float = 1800.0) -> None:
             st = meta.get("state")
             if age < max_age_sec:
                 continue
-            if st == "error" or (st == "done" and meta.get("pdf_bytes")):
+            if st in ("error", "cancelled") or (st == "done" and meta.get("pdf_bytes")):
                 _pdf_jobs.pop(jid, None)
 
 
@@ -253,6 +288,7 @@ def _fetch_chapter_list(slug_url: str) -> list[dict]:
                 "volume": vol,
                 "number": num,
                 "name": label_name,
+                "chapter_name": name,
                 "branch_id": bid,
                 "slug_url": slug_url,
                 "restricted": not open_ok,
@@ -270,10 +306,16 @@ def _chapter_query_path(slug_url: str, volume: str, number: str, branch_id: int 
     return f"/api/manga/{slug_url}/chapter?&volume={volume}&number={number}"
 
 
-def _fetch_page_urls(slug_url: str, volume: str, number: str, branch_id: int | None) -> list[str]:
+def _fetch_chapter_pages(
+    slug_url: str, volume: str, number: str, branch_id: int | None
+) -> tuple[list[str], str]:
+    """Список URL страниц и человекочитаемое имя главы из ответа API (если есть)."""
     path = _chapter_query_path(slug_url, volume, number, branch_id)
     j = _api_get(path)
-    pages = (j.get("data") or {}).get("pages") or []
+    data = j.get("data") or {}
+    pages = data.get("pages") or []
+    raw_title = data.get("name") or data.get("chapter_name") or data.get("title")
+    chapter_name = (str(raw_title).strip() if raw_title else "") or ""
     base = _image_server_base()
 
     def _pg_idx(p: dict) -> int:
@@ -293,7 +335,7 @@ def _fetch_page_urls(slug_url: str, volume: str, number: str, branch_id: int | N
             urls.append(f"{base}{u}")
         else:
             urls.append(f"{base}/{u}")
-    return urls
+    return urls, chapter_name
 
 
 @app.get("/")
@@ -364,13 +406,25 @@ def api_pages():
                     ),
                     400,
                 )
-            urls = _fetch_page_urls(
+            urls, chapter_name = _fetch_chapter_pages(
                 parsed["slug_url"],
                 parsed["volume"],
                 parsed["number"],
                 parsed["branch_id"],
             )
-            return jsonify({"urls": urls})
+            try:
+                _, manga_title = _resolve_slug_url(parsed["slug_url"])
+            except Exception:
+                manga_title = None
+            return jsonify(
+                {
+                    "urls": urls,
+                    "manga_title": manga_title,
+                    "volume": parsed["volume"],
+                    "number": parsed["number"],
+                    "chapter_name": chapter_name,
+                }
+            )
 
         if isinstance(chapter, str):
             chapter = json.loads(chapter)
@@ -386,8 +440,15 @@ def api_pages():
         if not slug_url or not volume or not number:
             return jsonify({"error": "В chapter нужны slug_url, volume, number"}), 400
 
-        urls = _fetch_page_urls(slug_url, volume, number, branch_id)
-        return jsonify({"urls": urls})
+        urls, chapter_name = _fetch_chapter_pages(slug_url, volume, number, branch_id)
+        return jsonify(
+            {
+                "urls": urls,
+                "volume": volume,
+                "number": number,
+                "chapter_name": chapter_name,
+            }
+        )
     except RuntimeError as e:
         return jsonify({"error": "API_ERROR", "hint": str(e)}), 422
     except httpx.HTTPError as e:
@@ -399,7 +460,7 @@ def api_pdf_start():
     """Запускает сборку PDF в фоне; прогресс смотрите через GET /api/pdf/status/<id>."""
     payload = request.get_json(force=True, silent=True) or {}
     urls = payload.get("urls") or []
-    title = re.sub(r"[^\w\-]+", "_", (payload.get("title") or "chapter")[:80]) or "chapter"
+    title = _safe_pdf_basename(payload.get("title") or "chapter")
 
     if not urls or not isinstance(urls, list):
         return jsonify({"error": "Нужен массив urls с прямыми ссылками на изображения"}), 400
@@ -416,6 +477,7 @@ def api_pdf_start():
             "pdf_bytes": None,
             "title": title,
             "created_mono": created,
+            "cancelled": False,
         }
 
     thread = threading.Thread(
@@ -443,7 +505,22 @@ def api_pdf_status(job_id: str):
         body["error"] = meta.get("error")
         body["failed_index"] = meta.get("failed_index")
         body["failed_url"] = meta.get("failed_url")
+    if meta["state"] == "cancelled":
+        body["error"] = meta.get("error") or "Отменено"
     return jsonify(body)
+
+
+@app.post("/api/pdf/cancel/<job_id>")
+def api_pdf_cancel(job_id: str):
+    with _jobs_lock:
+        meta = _pdf_jobs.get(job_id)
+        if not meta:
+            return jsonify({"error": "UNKNOWN_JOB"}), 404
+        st = meta.get("state")
+        if st in ("done", "error", "cancelled"):
+            return jsonify({"ok": True, "state": st})
+        meta["cancelled"] = True
+    return jsonify({"ok": True})
 
 
 @app.get("/api/pdf/result/<job_id>")
@@ -468,7 +545,7 @@ def api_pdf():
     """Синхронная сборка PDF (без прогресса), для совместимости."""
     payload = request.get_json(force=True, silent=True) or {}
     urls = payload.get("urls") or []
-    title = re.sub(r"[^\w\-]+", "_", (payload.get("title") or "chapter")[:80]) or "chapter"
+    title = _safe_pdf_basename(payload.get("title") or "chapter")
 
     if not urls or not isinstance(urls, list):
         return jsonify({"error": "Нужен массив urls с прямыми ссылками на изображения"}), 400
